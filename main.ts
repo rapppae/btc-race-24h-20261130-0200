@@ -8,7 +8,10 @@
 //   - Exit, the whole position: the close falls 1.0% below the highest close
 //     since entry (a trailing stop), or 2.0% below the position's cost (a
 //     stop-loss), or below the lowest close of the previous 180 bars (the
-//     breakout failed and the trend turned down).
+//     breakout failed and the trend turned down). After any exit the bot
+//     cools down: it may not re-enter until the close falls back to or below
+//     the 180-bar high, so a stop-out is never chased straight back into the
+//     same fading breakout at another ~44 bps a round trip.
 //
 // Why this shape: on the frozen dev window (28 Nov 21:48 UTC - 29 Nov 21:48 UTC,
 // 1,440 bars, $59,200 -> $59,291, +0.15%) the price chopped flat for 10 hours,
@@ -49,6 +52,16 @@ const MAX_SLIPPAGE_BPS = 100;
 const closes: number[] = [];
 /** Highest close since the current position was entered, 0 while flat. */
 let peakClose = 0;
+/**
+ * True while the bot is barred from re-entering after an exit. A trailing-stop
+ * or stop-loss exit means the breakout just failed; without this, the next
+ * bar's close can still sit above the 180-bar high, so the bot would buy
+ * straight back into the same fading move it was stopped out of and pay
+ * another ~44 bps round trip for it. The bar lifts only once the close falls
+ * back to or below the 180-bar high, i.e. the old breakout is dead and only a
+ * fresh one may be traded.
+ */
+let coolingDown = false;
 
 /** Highest and lowest close of the LOOKBACK bars before the current bar, or null before enough history. */
 function windowExtremes(): { hi: number; lo: number } | null {
@@ -85,6 +98,12 @@ await runBars({
     const orders: (BuyInput | SellInput)[] = [];
 
     if (held === undefined) {
+      // After an exit, the old breakout must die (close back at/below the
+      // trailing high) before a fresh one may be traded.
+      if (coolingDown) {
+        if (c <= w.hi) coolingDown = false;
+        return orders;
+      }
       // Entry: the close clears the trailing 180-bar high by the buffer.
       if (c * 10000 > w.hi * (10000 + BUFFER_BPS)) {
         const room = state.weightRoom(SYMBOL);
@@ -105,6 +124,7 @@ await runBars({
     if (stopLoss || breakdown || trailing) {
       orders.push({ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
       peakClose = 0;
+      coolingDown = true;
     }
     return orders;
   },
